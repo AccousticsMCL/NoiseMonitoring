@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "supabase-acoustics": {
+      "url": "https://mcp.supabase.com/mcp?project_ref=bxidvejgkvfbasfpkrqi&read_only=true&features=database,docs"
+    }
+  }
+}
