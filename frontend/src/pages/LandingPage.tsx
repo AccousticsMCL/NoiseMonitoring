@@ -11,29 +11,38 @@ import {
   TextInput,
   Title,
 } from "@mantine/core";
-import { DatePickerInput } from "@mantine/dates";
-import { Dropzone, type FileWithPath } from "@mantine/dropzone";
+import { DatePickerInput, DatesProvider } from "@mantine/dates";
+import { type FileWithPath } from "@mantine/dropzone";
 import { notifications } from "@mantine/notifications";
 import { useMutation } from "@tanstack/react-query";
-import {
-  IconAlertTriangle,
-  IconCloudRain,
-  IconUpload,
-  IconX,
-} from "@tabler/icons-react";
+import { IconAlertTriangle, IconCloudRain } from "@tabler/icons-react";
 import { useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
+import DataFileDropzone from "../components/DataFileDropzone";
 import LocationUploader, {
   type LocationUploaderValue,
 } from "../components/LocationUploader";
 import { api } from "../api/client";
 
 function formatDate(d: Date | null): string | null {
-  if (!d) return null;
+  if (!d || Number.isNaN(d.getTime())) return null;
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(
     d.getDate()
   ).padStart(2, "0")}`;
+}
+
+function parsePickerDate(v: Date | string | null): Date | null {
+  if (v == null) return null;
+  if (v instanceof Date) return Number.isNaN(v.getTime()) ? null : v;
+  // Prefer ISO YYYY-MM-DD from Mantine; avoid locale string parsing.
+  const iso = /^(\d{4})-(\d{2})-(\d{2})/.exec(v.trim());
+  if (iso) {
+    const d = new Date(Number(iso[1]), Number(iso[2]) - 1, Number(iso[3]));
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+  const d = new Date(v);
+  return Number.isNaN(d.getTime()) ? null : d;
 }
 
 export default function LandingPage() {
@@ -60,11 +69,22 @@ export default function LandingPage() {
   };
 
   const canSubmit = useMemo(() => {
-    if (!name.trim() || !date) return false;
+    if (!name.trim() || !formatDate(date)) return false;
     if (!weatherFile) return false;
     if (locations.length !== numLocations) return false;
     return locations.every((l) => l.file !== null);
   }, [name, date, weatherFile, locations, numLocations]);
+
+  const missingRequirements = useMemo(() => {
+    const missing: string[] = [];
+    if (!name.trim()) missing.push("project name");
+    if (!formatDate(date)) missing.push("survey date");
+    locations.forEach((l, i) => {
+      if (!l.file) missing.push(`noise file for Location ${i + 1}`);
+    });
+    if (!weatherFile) missing.push("weather file");
+    return missing;
+  }, [name, date, weatherFile, locations]);
 
   const create = useMutation({
     mutationFn: () =>
@@ -97,117 +117,106 @@ export default function LandingPage() {
   });
 
   return (
-    <Stack gap="lg" maw={1100} mx="auto">
-      <div>
-        <Title order={2}>New noise monitoring project</Title>
-        <Text c="dimmed" mt={4}>
-          Upload 15-minute noise data for each location plus a weather series for the
-          whole project (typically 10-minute samples; 15-minute exports are also
-          accepted).
-        </Text>
-      </div>
+    <DatesProvider settings={{ consistentWeeks: true }}>
+      <Stack gap="lg" maw={1100} mx="auto">
+        <div>
+          <Title order={2}>New noise monitoring project</Title>
+          <Text c="dimmed" mt={4}>
+            Upload 15-minute noise data for each location plus a weather series for the
+            whole project (typically 1-minute samples; 10- or 15-minute exports are also
+            accepted).
+          </Text>
+        </div>
 
-      <Card withBorder radius="md" p="lg">
-        <Stack gap="md">
-          <SimpleGrid cols={{ base: 1, sm: 3 }}>
-            <TextInput
-              label="Project name"
-              placeholder="e.g. Clonkeen wind farm EIA"
-              value={name}
-              onChange={(e) => setName(e.currentTarget.value)}
-              required
-            />
-            <DatePickerInput
-              label="Survey date"
-              value={date}
-              onChange={(v) => setDate(typeof v === "string" ? new Date(v) : v)}
-              valueFormat="DD MMM YYYY"
-              required
-            />
-            <Select
-              label="Number of noise monitoring locations"
-              data={Array.from({ length: 10 }, (_, i) => ({
-                value: String(i + 1),
-                label: String(i + 1),
-              }))}
-              value={String(numLocations)}
-              onChange={(v) => setNum(v ? Number(v) : 1)}
-              allowDeselect={false}
-            />
-          </SimpleGrid>
-
-          <SimpleGrid cols={{ base: 1, md: 2 }}>
-            {locations.map((v, i) => (
-              <LocationUploader
-                key={i}
-                index={i + 1}
-                value={v}
-                onChange={(nv) =>
-                  setLocations((prev) => prev.map((p, idx) => (idx === i ? nv : p)))
-                }
+        <Card withBorder radius="md" p="lg">
+          <Stack gap="md">
+            <SimpleGrid cols={{ base: 1, sm: 3 }}>
+              <TextInput
+                label="Project name"
+                placeholder="e.g. Clonkeen wind farm EIA"
+                value={name}
+                onChange={(e) => setName(e.currentTarget.value)}
+                required
               />
-            ))}
-          </SimpleGrid>
+              <DatePickerInput
+                label="Survey date"
+                value={date}
+                onChange={(v) => setDate(parsePickerDate(v))}
+                valueFormat="DD MMM YYYY"
+                required
+              />
+              <Select
+                label="Number of noise monitoring locations"
+                data={Array.from({ length: 10 }, (_, i) => ({
+                  value: String(i + 1),
+                  label: String(i + 1),
+                }))}
+                value={String(numLocations)}
+                onChange={(v) => setNum(v ? Number(v) : 1)}
+                allowDeselect={false}
+              />
+            </SimpleGrid>
 
-          <Paper withBorder p="md" radius="md">
-            <Stack gap="sm">
-              <Group gap="xs">
-                <IconCloudRain size={20} />
-                <Text fw={600}>Weather file (shared for all locations)</Text>
-              </Group>
-              {weatherFile && (
+            {!canSubmit && missingRequirements.length > 0 && (
+              <Alert color="gray" variant="light">
+                Still needed before you can create: {missingRequirements.join(", ")}.
+                Scroll to the dashed boxes below to attach the noise and weather files.
+              </Alert>
+            )}
+
+            <SimpleGrid cols={{ base: 1, md: 2 }}>
+              {locations.map((v, i) => (
+                <LocationUploader
+                  key={i}
+                  index={i + 1}
+                  value={v}
+                  onChange={(nv) =>
+                    setLocations((prev) => prev.map((p, idx) => (idx === i ? nv : p)))
+                  }
+                />
+              ))}
+            </SimpleGrid>
+
+            <Paper withBorder p="md" radius="md">
+              <Stack gap="sm">
+                <Group gap="xs">
+                  <IconCloudRain size={20} />
+                  <Text fw={600}>Weather file (shared for all locations)</Text>
+                </Group>
+                <DataFileDropzone
+                  file={weatherFile}
+                  onFileChange={setWeatherFile}
+                  idleIcon={<IconCloudRain size={32} />}
+                  idlePrimary="Drop the weather CSV/XLSX here (1-min preferred; wind speed + rainfall)"
+                  fileKindLabel="weather"
+                />
+              </Stack>
+            </Paper>
+
+            {create.isError && (
+              <Alert color="red" icon={<IconAlertTriangle />}>
+                {(create.error as Error)?.message}
+              </Alert>
+            )}
+
+            <Group justify="flex-end" align="center">
+              {!canSubmit && (
                 <Text size="sm" c="dimmed">
-                  {weatherFile.name} ({Math.round(weatherFile.size / 1024)} KB)
+                  Still needed: {missingRequirements.join(", ")}
                 </Text>
               )}
-              <Dropzone
-                onDrop={(f) => setWeatherFile(f[0] ?? null)}
-                maxFiles={1}
-                accept={{
-                  "text/csv": [".csv"],
-                  "application/vnd.ms-excel": [".xls"],
-                  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":
-                    [".xlsx"],
-                }}
+              <Button
+                onClick={() => create.mutate()}
+                loading={create.isPending}
+                disabled={!canSubmit}
+                size="md"
               >
-                <Group justify="center" gap="sm" mih={72} style={{ pointerEvents: "none" }}>
-                  <Dropzone.Accept>
-                    <IconUpload size={32} />
-                  </Dropzone.Accept>
-                  <Dropzone.Reject>
-                    <IconX size={32} />
-                  </Dropzone.Reject>
-                  <Dropzone.Idle>
-                    <IconCloudRain size={32} />
-                  </Dropzone.Idle>
-                  <Text size="sm" c="dimmed">
-                    {weatherFile
-                      ? "Drop a different file to replace"
-                      : "Drop the 10-min weather CSV/XLSX here (wind speed + rainfall)"}
-                  </Text>
-                </Group>
-              </Dropzone>
-            </Stack>
-          </Paper>
-
-          {create.isError && (
-            <Alert color="red" icon={<IconAlertTriangle />}>
-              {(create.error as Error)?.message}
-            </Alert>
-          )}
-
-          <Group justify="flex-end">
-            <Button
-              onClick={() => create.mutate()}
-              loading={create.isPending}
-              disabled={!canSubmit}
-              size="md"
-            >
-              Create project &amp; analyse
-            </Button>
-          </Group>
-        </Stack>
-      </Card>
-    </Stack>
+                Create project &amp; analyse
+              </Button>
+            </Group>
+          </Stack>
+        </Card>
+      </Stack>
+    </DatesProvider>
   );
 }
