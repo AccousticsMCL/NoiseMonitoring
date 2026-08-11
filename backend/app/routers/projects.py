@@ -19,6 +19,42 @@ from app.services import ingest, storage
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
 
+_DUPLICATE_TS_DETAIL = (
+    "Duplicate timestamps in the uploaded data (same clock value appears "
+    "more than once for one location or for weather). "
+    "If your file has separate Date and Time columns, upload again after "
+    "refreshing the app — or combine them into one timestamp column."
+)
+
+
+def _raise_duplicate_timestamp(exc: IntegrityError) -> None:
+    raise HTTPException(status_code=400, detail=_DUPLICATE_TS_DETAIL) from exc
+
+
+def _assert_weather_overlaps_noise(
+    weather_ts: pd.Series,
+    noise_ts: pd.Series,
+    *,
+    noise_label: str,
+) -> None:
+    """Reject uploads where the weather file does not cover the noise period."""
+    if weather_ts.empty or noise_ts.empty:
+        return
+    w_start = weather_ts.min()
+    w_end = weather_ts.max()
+    n_start = noise_ts.min()
+    n_end = noise_ts.max()
+    if n_end < w_start or n_start > w_end:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"{noise_label}: noise data runs {n_start:%Y-%m-%d %H:%M} to "
+                f"{n_end:%Y-%m-%d %H:%M}, but weather runs {w_start:%Y-%m-%d %H:%M} "
+                f"to {w_end:%Y-%m-%d %H:%M}. Upload a weather file for the same "
+                "survey period as the noise measurements."
+            ),
+        )
+
 
 @router.get("", response_model=list[ProjectSummary])
 def list_projects(db: Session = Depends(get_db)) -> list[Project]:
@@ -115,6 +151,8 @@ async def create_project(
             )
         )
 
+    weather_ts = parsed_weather.df["ts"]
+
     for spec, upload in zip(locations_spec, noise_files, strict=True):
         loc = Location(
             project_id=project.id,
@@ -122,7 +160,11 @@ async def create_project(
             label=str(spec.get("label") or f"Location {spec['index']}"),
         )
         db.add(loc)
-        db.flush()
+        try:
+            db.flush()
+        except IntegrityError as exc:
+            db.rollback()
+            _raise_duplicate_timestamp(exc)
 
         try:
             file_bytes = await upload.read()
@@ -133,6 +175,13 @@ async def create_project(
             raise HTTPException(
                 status_code=400, detail=f"{filename}: {exc}"
             ) from exc
+
+        noise_label = str(spec.get("label") or f"Location {spec['index']}")
+        _assert_weather_overlaps_noise(
+            weather_ts,
+            parsed.df["ts"],
+            noise_label=noise_label,
+        )
 
         noise_obj_path = storage.noise_path(
             project.id, loc.id, upload.filename or f"noise_{loc.index}.csv"
@@ -168,14 +217,6 @@ async def create_project(
         db.commit()
     except IntegrityError as exc:
         db.rollback()
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "Duplicate timestamps in the uploaded data (same clock value appears "
-                "more than once for one location or for weather). "
-                "If your file has separate Date and Time columns, upload again after "
-                "refreshing the app — or combine them into one timestamp column."
-            ),
-        ) from exc
+        _raise_duplicate_timestamp(exc)
     db.refresh(project)
     return project

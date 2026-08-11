@@ -1,4 +1,4 @@
-"""Align the 10-minute weather series onto the 15-minute noise timestamps."""
+"""Align weather samples onto the 15-minute noise timestamps."""
 
 from __future__ import annotations
 
@@ -11,10 +11,11 @@ def align_weather_to_noise(
 ) -> pd.DataFrame:
     """Return a DataFrame of weather values evaluated at every noise timestamp.
 
-    Wind speed is interpolated linearly from the nearest 10-minute samples.
-    Rainfall (a rate/accumulation value) is taken as the value of the nearest
-    10-minute bucket - summing would risk double counting since we don't know
-    whether the source reports intervals or instantaneous values.
+    Wind speed is interpolated linearly from the weather series (typically 1-,
+    10-, or 15-minute samples). Rainfall (a rate/accumulation value) is taken
+    as the value of the nearest weather bucket — summing would risk double
+    counting since we don't know whether the source reports intervals or
+    instantaneous values.
     """
     if weather.empty:
         return pd.DataFrame(
@@ -32,8 +33,9 @@ def align_weather_to_noise(
     ts_diffs = w["ts"].diff().dropna()
     if len(ts_diffs) > 0:
         med_weather_min = float(ts_diffs.dt.total_seconds().median() / 60.0)
+        # Tolerance scales with weather cadence (at least ~1.5 steps for fine grids).
         rain_tol = pd.Timedelta(
-            minutes=max(10.0, med_weather_min * 0.5 + 2.0)
+            minutes=max(med_weather_min, med_weather_min * 0.5 + 2.0, 1.0)
         )
     else:
         rain_tol = pd.Timedelta(minutes=10)
@@ -48,6 +50,8 @@ def align_weather_to_noise(
         .set_index("ts")
         .sort_index()
     )
+    w_min, w_max = w["ts"].min(), w["ts"].max()
+
     wind["wind_speed"] = pd.to_numeric(wind["wind_speed"], errors="coerce")
     wind["wind_speed"] = wind["wind_speed"].interpolate(method="time")
     wind = wind.reindex(target.tolist()).reset_index(drop=True)
@@ -67,4 +71,8 @@ def align_weather_to_noise(
             "rainfall": rain["rainfall"].to_numpy(),
         }
     )
+    # Do not extrapolate beyond the weather series — misleading when date ranges differ.
+    outside = (target < w_min) | (target > w_max)
+    if outside.any():
+        out.loc[outside, ["wind_speed", "rainfall"]] = pd.NA
     return out

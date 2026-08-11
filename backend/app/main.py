@@ -6,6 +6,7 @@ from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.core.config import get_settings
@@ -39,4 +40,14 @@ def health() -> dict[str, str]:
 
 FRONTEND_DIST = Path(__file__).resolve().parents[2] / "frontend" / "dist"
 if FRONTEND_DIST.is_dir():
+    _index_path = FRONTEND_DIST / "index.html"
+
+    @app.get("/")
+    def spa_index() -> FileResponse:
+        # Avoid stale bundled JS after frontend rebuilds (common on Windows).
+        return FileResponse(
+            _index_path,
+            headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+        )
+
     app.mount("/", StaticFiles(directory=FRONTEND_DIST, html=True), name="frontend")

@@ -2,7 +2,7 @@ import { Button, Group, Stack, Text } from "@mantine/core";
 import { Dropzone, type FileWithPath } from "@mantine/dropzone";
 import { notifications } from "@mantine/notifications";
 import { IconUpload, IconX } from "@tabler/icons-react";
-import { useRef, type ReactNode } from "react";
+import { useRef, type ChangeEvent, type ReactNode } from "react";
 
 const DATA_FILE_RE = /\.(csv|xlsx|xls)$/i;
 
@@ -27,7 +27,7 @@ export default function DataFileDropzone({
   idleSecondary = "or click Browse to choose a file",
   fileKindLabel = "data",
 }: Props) {
-  const openRef = useRef<() => void>(() => {});
+  const nativeInputRef = useRef<HTMLInputElement>(null);
 
   const pickFile = (files: FileWithPath[]) => {
     const next = files[0] ?? null;
@@ -43,6 +43,13 @@ export default function DataFileDropzone({
     onFileChange(next);
   };
 
+  const onNativePick = (event: ChangeEvent<HTMLInputElement>) => {
+    const next = event.target.files?.[0] ?? null;
+    event.target.value = "";
+    if (!next) return;
+    pickFile([next as FileWithPath]);
+  };
+
   return (
     <Stack gap="xs">
       {file && (
@@ -51,7 +58,6 @@ export default function DataFileDropzone({
         </Text>
       )}
       <Dropzone
-        openRef={openRef}
         onDrop={pickFile}
         onDropAny={(accepted, rejected) => {
           if (accepted.length === 0 && rejected.length > 0) {
@@ -93,7 +99,14 @@ export default function DataFileDropzone({
           </Stack>
         </Group>
       </Dropzone>
-      <Button variant="light" size="xs" onClick={() => openRef.current()}>
+      <input
+        ref={nativeInputRef}
+        type="file"
+        accept=".csv,.xlsx,.xls"
+        style={{ display: "none" }}
+        onChange={onNativePick}
+      />
+      <Button variant="light" size="xs" onClick={() => nativeInputRef.current?.click()}>
         Browse…
       </Button>
     </Stack>
