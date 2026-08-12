@@ -1,5 +1,5 @@
 import { Text } from "@mantine/core";
-import Plot from "react-plotly.js";
+import { Plot } from "../plotly";
 import type { Data, Layout } from "plotly.js-dist-min";
 import type { NoiseReadingOut, WeatherReadingOut } from "../types/api";
 import { useAnalysisChartFilters } from "../contexts/AnalysisChartFiltersContext";
@@ -8,16 +8,17 @@ import {
   INTERNAL_LAMAX_REFERENCE_DB,
   NOISE_COLORS,
   WEATHER_DISCOUNT,
+  applyMeasuredNoiseYAxisRange,
   baseLayout,
   internalLamaxNightHorizontalShapes,
-  isWeatherDiscountInterval,
+  loggerMsFromTs,
   plotlyConfigForExport,
 } from "./chartTheme";
 import { NOISE_SERIES_SPECS, type NoiseMetricFilterId } from "./noiseSeries";
 
 interface Props {
   readings: NoiseReadingOut[];
-  /** Same length/order as readings (aligned weather); enables caveat hints when hovering lines. */
+  /** Same length/order as readings (aligned weather); used for stats note only. */
   weatherAligned?: WeatherReadingOut[];
   onTogglePoint: (reading: NoiseReadingOut) => void;
   /** When omitted, card/header supplies the title (tighter top margin). */
@@ -51,28 +52,18 @@ export default function NoiseChart({
     weatherAligned.length === readings.length &&
     readings.length > 0;
 
-  const includedPairs = readings
-    .map((r, i) => ({
-      r,
-      w: aligned ? weatherAligned[i] : undefined,
-    }))
-    .filter(({ r }) => !r.excluded);
+  // Plot every noise sample — weather discount applies to stats only, not these lines.
   const excluded = readings.filter((r) => r.excluded);
 
   const traces: Data[] = NOISE_SERIES_SPECS.filter(
     (series) => !hiddenSet.has(series.filterId),
   ).flatMap((series): Data[] => {
-    type Pt = { x: string; y: number; customdata: string; adverse: boolean };
+    type Pt = { x: string; y: number; customdata: string };
     const pts: Pt[] = [];
-    for (const { r, w } of includedPairs) {
+    for (const r of readings) {
       const y = readingValue(r, series.key);
       if (y === null) continue;
-      pts.push({
-        x: r.ts,
-        y,
-        customdata: r.id,
-        adverse: isWeatherDiscountInterval(w),
-      });
+      pts.push({ x: r.ts, y, customdata: r.id });
     }
     if (pts.length === 0) return [];
     return [
@@ -89,11 +80,7 @@ export default function NoiseChart({
           width: 2.5,
           shape: "linear",
         },
-        hovertemplate: pts.map((p) =>
-          p.adverse
-            ? `<b>${series.plotLabel}</b>: %{y:.1f} dB<br>%{x|%d/%m/%Y %H:%M}<br><i>Wind/rain caveat</i><extra></extra>`
-            : `<b>${series.plotLabel}</b>: %{y:.1f} dB<br>%{x|%d/%m/%Y %H:%M}<extra></extra>`,
-        ),
+        hovertemplate: `<b>${series.plotLabel}</b>: %{y:.1f} dB<br>%{x|%d/%m/%Y %H:%M}<extra></extra>`,
       },
     ];
   });
@@ -131,9 +118,11 @@ export default function NoiseChart({
       layout.margin = { ...layout.margin, t: 30 };
     }
 
+    applyMeasuredNoiseYAxisRange(layout, readings);
+
     if (nightInternalRef === "internal45" && readings.length > 0) {
       const times = readings
-        .map((r) => new Date(r.ts).getTime())
+        .map((r) => loggerMsFromTs(r.ts))
         .filter((t) => !Number.isNaN(t));
       if (times.length > 0) {
         const minMs = Math.min(...times);
@@ -177,9 +166,10 @@ export default function NoiseChart({
       />
       {aligned && (
         <Text size="xs" c="dimmed" mt="xs">
-          Hover the noise traces: where wind speed exceeds{" "}
-          {WEATHER_DISCOUNT.windSpeedMs} m/s or there is rainfall, the tooltip notes a
-          caveat for interpreting levels.
+          All noise intervals are shown. Intervals with wind speed{" "}
+          {WEATHER_DISCOUNT.windSpeedMs} m/s or greater, or rainfall greater than{" "}
+          {WEATHER_DISCOUNT.rainfallMm} mm in {WEATHER_DISCOUNT.minConcurrentRainIntervals}+
+          consecutive intervals, are omitted from statistical analysis only.
         </Text>
       )}
     </>

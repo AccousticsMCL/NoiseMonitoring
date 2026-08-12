@@ -1,8 +1,8 @@
 import { Button, Group, Stack, Table, Text } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
 import { IconFileSpreadsheet, IconFileTypeDoc } from "@tabler/icons-react";
-import { Fragment } from "react";
-import Plot from "react-plotly.js";
+import { Fragment, forwardRef, useCallback, useImperativeHandle } from "react";
+import { Plot } from "../plotly";
 import type { Data, Layout } from "plotly.js-dist-min";
 import type { NoiseReadingOut, WeatherReadingOut } from "../types/api";
 import { useAnalysisChartFilters } from "../contexts/AnalysisChartFiltersContext";
@@ -11,12 +11,21 @@ import {
   CHART_SURFACE,
   INTERNAL_LAMAX_REFERENCE_DB,
   INTERNAL_LAMAX_REFERENCE_LINE,
+  MCL_BRAND,
+  NIGHT_LAMAX_MEASURED_BAR_FILL,
   NOISE_COLORS,
   NOISE_CHART_X_HOURLY_DTICK_MS,
+  NOISE_Y_AXIS_FLOOR_DB,
+  NOISE_Y_AXIS_HEADROOM_DB,
   WEATHER_DISCOUNT,
   baseLayout,
+  formatLoggerTimestamp,
   isNightTimeLocal,
+  loggerIsoFromMs,
+  loggerIsoFromTs,
+  loggerMsFromTs,
   isWeatherDiscountInterval,
+  rainRunDiscountFlags,
   nightPeriodLabelDateLocal,
   type NightInternalRefGraphValue,
   plotlyConfigForExport,
@@ -39,6 +48,10 @@ interface Props {
   exportFileBase?: string;
 }
 
+export type NightLamaxChartHandle = {
+  getTableExportInput: () => NightLamaxTableExportInput | null;
+};
+
 function lamaxValue(r: NoiseReadingOut): number | null {
   const v = r.lmax;
   return typeof v === "number" && !Number.isNaN(v) ? v : null;
@@ -46,10 +59,10 @@ function lamaxValue(r: NoiseReadingOut): number | null {
 
 /**
  * LAmax shown on charts / table / exports: subtract a fixed correction from the raw level,
- * then round up to a whole dB.
+ * then round to the nearest whole dB.
  */
 function displayNightLamaxDb(rawDb: number, subtractDb: number): number {
-  return Math.ceil(rawDb - subtractDb);
+  return Math.round(rawDb - subtractDb);
 }
 
 /** DD/MM/YYYY to match {@link DailySummaryTable} night rows. */
@@ -76,7 +89,7 @@ function addCalendarDaysYmd(ymd: string, days: number): string {
   return `${dt.getFullYear()}-${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())}`;
 }
 
-/** Night span with calendar date at 23:00 and following calendar date at 07:00. */
+/** Night span from 23:00 start date to 07:00 next calendar date (07:00:00 is daytime). */
 function formatNightPeriodTitleTimespan(periodDateYmd: string): string {
   const morningDate = addCalendarDaysYmd(periodDateYmd, 1);
   return `${formatSummaryDate(periodDateYmd)} 23:00 hrs – ${formatSummaryDate(morningDate)} 07:00 hrs`;
@@ -85,7 +98,7 @@ function formatNightPeriodTitleTimespan(periodDateYmd: string): string {
 /** Bar thickness on the date axis (ms), from typical spacing between samples. */
 function barWidthMsFromTimestamps(sortedIsoStrings: string[]): number {
   const times = sortedIsoStrings
-    .map((s) => new Date(s).getTime())
+    .map((s) => loggerMsFromTs(s))
     .filter((t) => !Number.isNaN(t))
     .sort((a, b) => a - b);
   if (times.length < 2) return 15 * 60 * 1000;
@@ -101,8 +114,18 @@ function barWidthMsFromTimestamps(sortedIsoStrings: string[]): number {
   return Math.min(Math.max(w, 2 * 60 * 1000), 6 * 60 * 60 * 1000);
 }
 
+/** Night LAmax bars: cap width so the 06:00–07:00 hour is not clipped on the x-axis. */
+function nightLamaxBarWidthMsFromTimestamps(sortedIsoStrings: string[]): number {
+  const NIGHT_LAMAX_BAR_MAX_WIDTH_MS = 22 * 60 * 1000;
+  return Math.min(
+    barWidthMsFromTimestamps(sortedIsoStrings),
+    NIGHT_LAMAX_BAR_MAX_WIDTH_MS,
+  );
+}
+
 const LAMAX_LEVEL_SUBTRACT_15_DB = 15;
 const LAMAX_LEVEL_SUBTRACT_30_DB = 30;
+const NIGHT_LAMAX_TOP_OCCURRENCES = 15;
 
 /** Line/markers styling for LAmax −15 / −30 overlays (distinct from per-night LAmax bar fills). */
 const NIGHT_LAMAX_ADJUSTED_BAR: Record<
@@ -110,24 +133,25 @@ const NIGHT_LAMAX_ADJUSTED_BAR: Record<
   { fill: string; lineDefault: string; mantineC: string }
 > = {
   15: {
-    fill: "#14b8a6",
-    lineDefault: "rgba(13, 148, 136, 0.55)",
+    fill: MCL_BRAND.tealDark,
+    lineDefault: "rgba(10, 120, 137, 0.55)",
     mantineC: "teal.7",
   },
   30: {
-    fill: "#ca8a04",
-    lineDefault: "rgba(161, 98, 7, 0.52)",
+    fill: MCL_BRAND.accentGold,
+    lineDefault: "rgba(196, 147, 42, 0.52)",
     mantineC: "yellow.8",
   },
 };
 
-/** Measured LAmax bar fill on night charts (classic turquoise). */
-const NIGHT_LAMAX_MEASURED_BAR_FILL = "#40e0d0";
-
-/** Left padding before the earliest plotted sample (still within statutory night). */
+/** Left padding before the earliest plotted sample (not earlier than chart x-axis start). */
 const NIGHT_CHART_X_PADDING_BEFORE_FIRST_MS = 30 * 60 * 1000;
 
-/** Statutory night window [23:00 start day, 07:00 next calendar day] as epoch ms for `xaxis.range`. */
+/** LAmax chart x-axis starts 22:45 on the night start date (data window remains 23:00–07:00). */
+const NIGHT_CHART_X_AXIS_START_HOUR = 22;
+const NIGHT_CHART_X_AXIS_START_MINUTE = 45;
+
+/** Night LAmax x-axis [22:45 start day, 07:00 next day) as epoch ms. */
 function nightPeriodXAxisRangeMs(periodDateYmd: string): [number, number] | null {
   const [yStr, mStr, dStr] = periodDateYmd.split("-");
   const y = Number(yStr);
@@ -136,12 +160,20 @@ function nightPeriodXAxisRangeMs(periodDateYmd: string): [number, number] | null
   if (!yStr || !mStr || !dStr || Number.isNaN(y) || Number.isNaN(m) || Number.isNaN(d)) {
     return null;
   }
-  const start = new Date(y, m - 1, d, 23, 0, 0, 0);
+  const start = new Date(
+    y,
+    m - 1,
+    d,
+    NIGHT_CHART_X_AXIS_START_HOUR,
+    NIGHT_CHART_X_AXIS_START_MINUTE,
+    0,
+    0,
+  );
   const end = new Date(y, m - 1, d + 1, 7, 0, 0, 0);
   return [start.getTime(), end.getTime()];
 }
 
-/** X-axis range: statutory night end, start eased left before first data when possible. */
+/** X-axis range: 22:45 through 07:00 next morning only (no pad past 07:00). */
 function nightPeriodXAxisRangeWithLeadingPad(
   periodDateYmd: string,
   dataTimesMs: number[],
@@ -150,13 +182,36 @@ function nightPeriodXAxisRangeWithLeadingPad(
   if (!statutory) return null;
   const [statStart, statEnd] = statutory;
   const valid = dataTimesMs.filter((t) => !Number.isNaN(t));
-  if (valid.length === 0) return [statStart, statEnd];
+  const rangeEnd = statEnd;
+  if (valid.length === 0) return [statStart, rangeEnd];
   const tMin = Math.min(...valid);
   const rangeStart = Math.max(
     statStart,
     tMin - NIGHT_CHART_X_PADDING_BEFORE_FIRST_MS,
   );
-  return [rangeStart, statEnd];
+  return [rangeStart, rangeEnd];
+}
+
+/** Peak displayed LAmax on a night chart (bars, overlays, excluded markers). */
+function peakDisplayedNightLamaxDb(
+  ppts: { lamaxRawDb: number }[],
+  subtractsDb: NightLamaxDualAdjustDb[],
+  excludedDisplayedDb: number[],
+): number | null {
+  let peak: number | null = null;
+  const consider = (y: number) => {
+    peak = peak === null ? y : Math.max(peak, y);
+  };
+  for (const p of ppts) {
+    consider(displayNightLamaxDb(p.lamaxRawDb, 0));
+    for (const sub of subtractsDb) {
+      consider(displayNightLamaxDb(p.lamaxRawDb, sub));
+    }
+  }
+  for (const y of excludedDisplayedDb) {
+    consider(y);
+  }
+  return peak;
 }
 
 /** Fallback level for excluded markers when LAmax is missing. */
@@ -167,13 +222,16 @@ function excludedPlotY(r: NoiseReadingOut): number | null {
   return typeof db === "number" && !Number.isNaN(db) ? db : null;
 }
 
-export default function NightLamaxChart({
-  readings,
-  weatherAligned,
-  onTogglePoint,
-  chartHeight = 420,
-  exportFileBase,
-}: Props) {
+export default forwardRef<NightLamaxChartHandle, Props>(function NightLamaxChart(
+  {
+    readings,
+    weatherAligned,
+    onTogglePoint,
+    chartHeight = 420,
+    exportFileBase,
+  },
+  ref,
+) {
   const {
     nightInternalRef,
     showNightLamaxMinus15,
@@ -187,12 +245,13 @@ export default function NightLamaxChart({
     weatherAligned &&
     weatherAligned.length === readings.length &&
     readings.length > 0;
+  const rainFlags = aligned ? rainRunDiscountFlags(weatherAligned) : [];
 
   /** −15 / −30 overlays only when every chart-eligible night row has LAmax (omitting windy/rainy intervals). */
   const suppressAdjustedDueToMissingLamax = readings.some((r, i) => {
     if (!isNightTimeLocal(r.ts) || r.excluded) return false;
     const w = aligned ? weatherAligned?.[i] : undefined;
-    if (isWeatherDiscountInterval(w)) return false;
+    if (isWeatherDiscountInterval(w, Boolean(rainFlags[i]))) return false;
     return lamaxValue(r) === null;
   });
   const plottedSubtractsDb: NightLamaxDualAdjustDb[] = suppressAdjustedDueToMissingLamax
@@ -200,29 +259,33 @@ export default function NightLamaxChart({
     : activeSubtractsDb;
   const showGroupedAdjusted = plottedSubtractsDb.length > 0;
 
+  // Plot every night LAmax — weather discount applies to the peak/table analysis only.
   type Pt = {
-    x: string;
+    /** Plotly x (logger wall clock, no `Z`). */
+    xIso: string;
+    ts: string;
     lamaxRawDb: number;
     customdata: string;
     periodDate: string;
   };
   const pts: Pt[] = [];
-  readings.forEach((r, i) => {
+  readings.forEach((r) => {
     if (!isNightTimeLocal(r.ts) || r.excluded) return;
     const rawDb = lamaxValue(r);
     if (rawDb === null) return;
-    const w = aligned ? weatherAligned[i] : undefined;
-    if (isWeatherDiscountInterval(w)) return;
     const periodDate = nightPeriodLabelDateLocal(r.ts);
     if (!periodDate) return;
+    const xIso = loggerIsoFromTs(r.ts);
+    if (!xIso) return;
     pts.push({
-      x: r.ts,
+      xIso,
+      ts: r.ts,
       lamaxRawDb: rawDb,
       customdata: r.id,
       periodDate,
     });
   });
-  pts.sort((a, b) => new Date(a.x).getTime() - new Date(b.x).getTime());
+  pts.sort((a, b) => a.xIso.localeCompare(b.xIso));
 
   const excludedNight = readings.filter(
     (r) => r.excluded && isNightTimeLocal(r.ts),
@@ -236,19 +299,6 @@ export default function NightLamaxChart({
     })
     .filter((p): p is { r: NoiseReadingOut; y: number } => p !== null);
 
-  if (pts.length === 0 && excludedPts.length === 0) {
-    return (
-      <Text size="sm" c="dimmed">
-        No night-time LAmax samples in 23:00–07:00 (local) with level data for this
-        location
-        {aligned
-          ? ` after omitting intervals with wind speed above ${WEATHER_DISCOUNT.windSpeedMs} m/s or rainfall greater than 0 mm`
-          : ""}
-        .
-      </Text>
-    );
-  }
-
   const periodOrder = [
     ...new Set([
       ...pts.map((p) => p.periodDate),
@@ -260,7 +310,7 @@ export default function NightLamaxChart({
     if (!isNightTimeLocal(r.ts) || r.excluded) return false;
     if (lamaxValue(r) === null) return false;
     const w = aligned ? weatherAligned[i] : undefined;
-    if (isWeatherDiscountInterval(w)) return false;
+    if (isWeatherDiscountInterval(w, Boolean(rainFlags[i]))) return false;
     return true;
   });
 
@@ -283,15 +333,37 @@ export default function NightLamaxChart({
     if (list) list.push(r);
     else byNightPeriod.set(key, [r]);
   }
-  const nightPeriodTop5 = [...byNightPeriod.keys()]
+  const nightPeriodTopRanked = [...byNightPeriod.keys()]
     .sort()
     .map((periodDate) => ({
       periodDate,
       readings: [...(byNightPeriod.get(periodDate) ?? [])]
         .sort((a, b) => lamaxValue(b)! - lamaxValue(a)!)
-        .slice(0, 5),
+        .slice(0, NIGHT_LAMAX_TOP_OCCURRENCES),
     }))
     .filter((s) => s.readings.length > 0);
+
+  const duplicateNoteByReadingId = new Map<string, string>();
+  for (const rows of byNightPeriod.values()) {
+    const countByDisplayedLamax = new Map<number, number>();
+    for (const row of rows) {
+      const measured = displayNightLamaxDb(lamaxValue(row)!, 0);
+      countByDisplayedLamax.set(
+        measured,
+        (countByDisplayedLamax.get(measured) ?? 0) + 1,
+      );
+    }
+    for (const row of rows) {
+      const measured = displayNightLamaxDb(lamaxValue(row)!, 0);
+      const duplicateCount = countByDisplayedLamax.get(measured) ?? 1;
+      if (duplicateCount > 1) {
+        duplicateNoteByReadingId.set(
+          row.id,
+          `${duplicateCount} occurrences at ${measured} dB`,
+        );
+      }
+    }
+  }
 
   const buildNightLamaxExportInput = (): NightLamaxTableExportInput => {
     const subs = plottedSubtractsDb;
@@ -300,21 +372,22 @@ export default function NightLamaxChart({
       overallPeak: overallPeakReadings.map((r) => {
         const raw = lamaxValue(r)!;
         return {
-          timestampDisplay: new Date(r.ts).toLocaleString(),
+          timestampDisplay: formatLoggerTimestamp(r.ts),
           lamaxDb: displayNightLamaxDb(raw, 0).toFixed(0),
           lamaxAdjustedDb: subs.map((s) =>
             displayNightLamaxDb(raw, s).toFixed(0),
           ),
         };
       }),
-      nights: nightPeriodTop5.map(({ periodDate, readings: nr }) => ({
+      nights: nightPeriodTopRanked.map(({ periodDate, readings: nr }) => ({
         periodTitle: formatNightPeriodTitleTimespan(periodDate),
         rows: nr.map((row, i) => {
           const raw = lamaxValue(row)!;
           return {
             rank: i + 1,
-            timestampDisplay: new Date(row.ts).toLocaleString(),
+            timestampDisplay: formatLoggerTimestamp(row.ts),
             lamaxDb: displayNightLamaxDb(raw, 0).toFixed(0),
+            occurrenceNote: duplicateNoteByReadingId.get(row.id) ?? "",
             lamaxAdjustedDb: subs.map((s) =>
               displayNightLamaxDb(raw, s).toFixed(0),
             ),
@@ -323,6 +396,20 @@ export default function NightLamaxChart({
       })),
     };
   };
+
+  const getTableExportInput = useCallback((): NightLamaxTableExportInput | null => {
+    if (pts.length === 0 && excludedPts.length === 0) return null;
+    return buildNightLamaxExportInput();
+  }, [
+    pts.length,
+    excludedPts.length,
+    plottedSubtractsDb,
+    overallPeakReadings,
+    nightPeriodTopRanked,
+    duplicateNoteByReadingId,
+  ]);
+
+  useImperativeHandle(ref, () => ({ getTableExportInput }), [getTableExportInput]);
 
   const exportSlug = slugifyFileBase(exportFileBase ?? "night-lamax");
 
@@ -375,12 +462,25 @@ export default function NightLamaxChart({
     periodDate: string,
     dataTimesMs: number[],
     graphView: NightInternalRefGraphValue,
+    yAxisPeakDb: number | null,
   ): Partial<Layout> => {
     const layout = baseLayout();
     if (!layout) return {};
-    // Same outer plot height as graphs 1–2 (`chartHeight`); match their margins so the
-    // data area is not shrunk by an oversized bottom margin (was b: 308 for a low legend).
-    layout.margin = { ...(layout.margin ?? {}), t: 32, r: 72, b: 108, l: 74 };
+    // Horizontal legend under the x-axis title: reserve enough bottom margin so Plotly’s
+    // axis title (with automargin off) and the legend don’t share the same band.
+    layout.margin = { ...(layout.margin ?? {}), t: 32, r: 72, b: 204, l: 86 };
+    if (layout.legend && typeof layout.legend === "object" && !Array.isArray(layout.legend)) {
+      layout.legend = {
+        ...layout.legend,
+        orientation: "h",
+        x: 0.5,
+        xanchor: "center",
+        y: -0.32,
+        yanchor: "top",
+        xref: "paper",
+        yref: "paper",
+      };
+    }
     layout.bargap = 0.14;
     layout.bargroupgap = 0.06;
     if (layout.yaxis && typeof layout.yaxis === "object" && !Array.isArray(layout.yaxis)) {
@@ -389,6 +489,7 @@ export default function NightLamaxChart({
         title: {
           text: "LAmax (dB re 2\u00d710\u207b\u2075 Pa)",
           font: { ...CHART_FONT, size: 13 },
+          standoff: 12,
         },
         gridcolor: CHART_SURFACE.gridMajor,
         minor: {
@@ -398,6 +499,17 @@ export default function NightLamaxChart({
           gridwidth: 1,
         },
       };
+      if (yAxisPeakDb !== null) {
+        const yMin =
+          Array.isArray(layout.yaxis.range) && layout.yaxis.range.length >= 1
+            ? Number(layout.yaxis.range[0])
+            : NOISE_Y_AXIS_FLOOR_DB;
+        layout.yaxis = {
+          ...layout.yaxis,
+          range: [yMin, yAxisPeakDb + NOISE_Y_AXIS_HEADROOM_DB],
+          autorange: false,
+        };
+      }
     }
     const rangeMs = nightPeriodXAxisRangeWithLeadingPad(periodDate, dataTimesMs);
     if (layout.xaxis && typeof layout.xaxis === "object" && !Array.isArray(layout.xaxis)) {
@@ -406,9 +518,9 @@ export default function NightLamaxChart({
         title: {
           text: "Time (hrs)",
           font: { ...CHART_FONT, size: 13 },
-          standoff: 36,
+          standoff: 10,
         },
-        automargin: true,
+        automargin: false,
         ticklabelstandoff: 8,
         gridcolor: CHART_SURFACE.gridMajor,
         dtick: NOISE_CHART_X_HOURLY_DTICK_MS,
@@ -445,8 +557,8 @@ export default function NightLamaxChart({
             type: "line",
             xref: "x",
             yref: "y",
-            x0: new Date(rangeMs[0]).toISOString(),
-            x1: new Date(rangeMs[1]).toISOString(),
+            x0: loggerIsoFromMs(rangeMs[0]),
+            x1: loggerIsoFromMs(rangeMs[1]),
             y0: INTERNAL_LAMAX_REFERENCE_DB,
             y1: INTERNAL_LAMAX_REFERENCE_DB,
             line: {
@@ -459,8 +571,8 @@ export default function NightLamaxChart({
             type: "line",
             xref: "x",
             yref: "y",
-            x0: new Date(rangeMs[0]).toISOString(),
-            x1: new Date(rangeMs[1]).toISOString(),
+            x0: loggerIsoFromMs(rangeMs[0]),
+            x1: loggerIsoFromMs(rangeMs[1]),
             y0: INTERNAL_LAMAX_REFERENCE_DB,
             y1: INTERNAL_LAMAX_REFERENCE_DB,
             line: {
@@ -474,7 +586,7 @@ export default function NightLamaxChart({
           {
             xref: "x",
             yref: "y",
-            x: new Date(rangeMs[1]).toISOString(),
+            x: loggerIsoFromMs(rangeMs[1]),
             y: INTERNAL_LAMAX_REFERENCE_DB,
             text: `${INTERNAL_LAMAX_REFERENCE_DB} dB`,
             showarrow: false,
@@ -493,6 +605,15 @@ export default function NightLamaxChart({
     return layout;
   };
 
+  if (pts.length === 0 && excludedPts.length === 0) {
+    return (
+      <Text size="sm" c="dimmed">
+        No night-time LAmax samples in the statutory night band (23:00–07:00 local;
+        07:00:00 is daytime) with level data for this location.
+      </Text>
+    );
+  }
+
   return (
     <>
       <Stack gap="lg" w="100%">
@@ -501,27 +622,37 @@ export default function NightLamaxChart({
           const periodExcluded = excludedPts.filter(
             ({ r }) => nightPeriodLabelDateLocal(r.ts) === periodDate,
           );
-          const dataTimesMs = [
-            ...ppts.map((p) => new Date(p.x).getTime()),
-            ...periodExcluded.map(({ r }) => new Date(r.ts).getTime()),
+          const dataTimestampsIso = [
+            ...ppts.map((p) => p.ts),
+            ...periodExcluded.map(({ r }) => r.ts),
           ];
-          const rangeMs = nightPeriodXAxisRangeWithLeadingPad(
-            periodDate,
-            dataTimesMs,
+          const dataTimesMs = [
+            ...ppts.map((p) => loggerMsFromTs(p.ts)),
+            ...periodExcluded.map(({ r }) => loggerMsFromTs(r.ts)),
+          ].filter((t) => !Number.isNaN(t));
+          const barWidthMs =
+            nightLamaxBarWidthMsFromTimestamps(dataTimestampsIso);
+          const peakDisplayed = peakDisplayedNightLamaxDb(
+            ppts,
+            plottedSubtractsDb,
+            periodExcluded.map(({ y }) => y),
           );
           const layout = layoutForPeriod(
             periodDate,
             dataTimesMs,
             nightInternalRef,
+            peakDisplayed,
           );
 
           const periodTraces: Data[] = [];
           if (ppts.length > 0) {
-            const barWidthMs = barWidthMsFromTimestamps(ppts.map((p) => p.x));
+            const barWidthMs = nightLamaxBarWidthMsFromTimestamps(
+              ppts.map((p) => p.ts),
+            );
             periodTraces.push({
               type: "bar",
               name: showGroupedAdjusted ? "Measured LAmax" : "LAmax",
-              x: ppts.map((p) => p.x),
+              x: ppts.map((p) => p.xIso),
               y: ppts.map((p) => displayNightLamaxDb(p.lamaxRawDb, 0)),
               customdata: ppts.map((p) => p.customdata),
               width: barWidthMs,
@@ -530,7 +661,7 @@ export default function NightLamaxChart({
                 color: NIGHT_LAMAX_MEASURED_BAR_FILL,
                 line: {
                   width: 1.15,
-                  color: "rgba(15, 23, 42, 0.42)",
+                  color: MCL_BRAND.strokeSubtle,
                 },
               },
               hovertemplate:
@@ -542,7 +673,7 @@ export default function NightLamaxChart({
                 type: "scatter",
                 mode: "lines+markers",
                 name: `LAmax −${sub} dB`,
-                x: ppts.map((p) => p.x),
+                x: ppts.map((p) => p.xIso),
                 y: ppts.map((p) =>
                   displayNightLamaxDb(p.lamaxRawDb, sub),
                 ),
@@ -570,7 +701,7 @@ export default function NightLamaxChart({
               type: "scatter",
               mode: "markers",
               name: "Excluded",
-              x: periodExcluded.map(({ r }) => r.ts),
+              x: periodExcluded.map(({ r }) => loggerIsoFromTs(r.ts) ?? r.ts),
               y: periodExcluded.map(({ y }) => y),
               customdata: periodExcluded.map(({ r }) => r.id),
               marker: {
@@ -585,12 +716,18 @@ export default function NightLamaxChart({
             });
           }
           layout.showlegend = periodTraces.length > 1;
+          if (!layout.showlegend && layout.margin && typeof layout.margin === "object") {
+            layout.margin = { ...layout.margin, r: 72, b: 100 };
+          }
+
+          const nightCaption = `Night ${formatNightPeriodTitleTimespan(periodDate)}`;
 
           return (
             <Stack key={periodDate} gap="xs">
               <Text fw={600} size="sm">
-                Night {formatNightPeriodTitleTimespan(periodDate)}
+                {nightCaption}
               </Text>
+              <div data-export-caption={nightCaption}>
               <Plot
                 data={periodTraces}
                 layout={layout}
@@ -601,20 +738,21 @@ export default function NightLamaxChart({
                 useResizeHandler
                 onClick={handleNightPlotClick}
               />
+              </div>
             </Stack>
           );
         })}
       </Stack>
       {suppressAdjustedDueToMissingLamax && activeSubtractsDb.length > 0 ? (
         <Text size="xs" c="orange.8" mt="sm">
-          {`Some chart-eligible night-time readings have no LAmax value. LAmax −15 / −30 overlays (and matching table/export columns) stay off until every such row includes LAmax (intervals omitted for wind > ${WEATHER_DISCOUNT.windSpeedMs} m/s or rain > 0 mm do not count).`}
+          {`Some chart-eligible night-time readings have no LAmax value. LAmax −15 / −30 overlays (and matching table/export columns) stay off until every such row includes LAmax (intervals omitted for wind ${WEATHER_DISCOUNT.windSpeedMs} m/s or greater, or rain > ${WEATHER_DISCOUNT.rainfallMm} mm in ${WEATHER_DISCOUNT.minConcurrentRainIntervals}+ consecutive intervals, do not count).`}
         </Text>
       ) : null}
-      {nightPeriodTop5.length > 0 && (
+      {nightPeriodTopRanked.length > 0 && (
         <>
           <Group justify="space-between" align="flex-end" wrap="wrap" mt="md">
             <Text size="sm" fw={600}>
-              Top 5 highest LAmax per night (23:00–07:00)
+              Top {NIGHT_LAMAX_TOP_OCCURRENCES} highest LAmax per statutory night (23:00–07:00 local)
             </Text>
             <Group gap="xs">
               <Button
@@ -643,6 +781,7 @@ export default function NightLamaxChart({
                 <Table.Th ta="right">
                   {showGroupedAdjusted ? "Measured LAmax (dB)" : "LAmax (dB)"}
                 </Table.Th>
+                <Table.Th>Occurrence note</Table.Th>
                 {plottedSubtractsDb.map((sub) => (
                   <Table.Th key={sub} ta="right">{`LAmax −${sub} (dB)`}</Table.Th>
                 ))}
@@ -654,7 +793,7 @@ export default function NightLamaxChart({
                   <Table.Tr
                     key={r.id}
                     style={{
-                      background: "rgba(245, 179, 1, 0.14)",
+                      background: MCL_BRAND.highlightGold,
                     }}
                   >
                     {i === 0 ? (
@@ -674,12 +813,17 @@ export default function NightLamaxChart({
                     ) : null}
                     <Table.Td>
                       <Text size="sm">
-                        {new Date(r.ts).toLocaleString()}
+                        {formatLoggerTimestamp(r.ts)}
                       </Text>
                     </Table.Td>
                     <Table.Td ta="right">
                       <Text size="sm" fw={600}>
                         {displayNightLamaxDb(lamaxValue(r)!, 0).toFixed(0)}
+                      </Text>
+                    </Table.Td>
+                    <Table.Td>
+                      <Text size="xs" c="dimmed">
+                        {duplicateNoteByReadingId.get(r.id) ?? ""}
                       </Text>
                     </Table.Td>
                     {plottedSubtractsDb.map((sub) => (
@@ -695,10 +839,10 @@ export default function NightLamaxChart({
                     ))}
                   </Table.Tr>
                 ))}
-              {nightPeriodTop5.map(({ periodDate, readings: periodRows }) => (
+              {nightPeriodTopRanked.map(({ periodDate, readings: periodRows }) => (
                 <Fragment key={periodDate}>
-                  <Table.Tr style={{ background: "#f8fafc" }}>
-                    <Table.Th colSpan={3 + plottedSubtractsDb.length}>
+                  <Table.Tr style={{ background: MCL_BRAND.surfaceTint }}>
+                    <Table.Th colSpan={4 + plottedSubtractsDb.length}>
                       <Text size="xs" c="dimmed" fw={600}>
                         Night {formatNightPeriodTitleTimespan(periodDate)}
                       </Text>
@@ -708,10 +852,15 @@ export default function NightLamaxChart({
                     <Table.Tr key={r.id}>
                       <Table.Td>{i + 1}</Table.Td>
                       <Table.Td>
-                        <Text size="sm">{new Date(r.ts).toLocaleString()}</Text>
+                        <Text size="sm">{formatLoggerTimestamp(r.ts)}</Text>
                       </Table.Td>
                       <Table.Td ta="right">
                         {displayNightLamaxDb(lamaxValue(r)!, 0).toFixed(0)}
+                      </Table.Td>
+                      <Table.Td>
+                        <Text size="xs" c="dimmed">
+                          {duplicateNoteByReadingId.get(r.id) ?? ""}
+                        </Text>
                       </Table.Td>
                       {plottedSubtractsDb.map((sub) => (
                         <Table.Td key={sub} ta="right">
@@ -732,19 +881,20 @@ export default function NightLamaxChart({
         </>
       )}
       <Text size="xs" c="dimmed" mt="xs">
-        Each chart is one statutory night (23:00–07:00 local, matching the daily summary). The
-        time axis is limited to that window only (no daytime segment).
+        Each chart is one statutory night (23:00–07:00 local; 07:00:00 is daytime —
+        matching the daily summary). The time axis runs 22:45–07:00 on each night chart (no
+        daytime segment).
         {nightInternalRef === "internal45" &&
           ` Internal LAmax ${INTERNAL_LAMAX_REFERENCE_DB} dB is a horizontal line on the LAmax axis; graphs 1–2 show the same level across each night segment.`}
         {plottedSubtractsDb.includes(LAMAX_LEVEL_SUBTRACT_15_DB) &&
-          " Teal line: LAmax −15 dB (rounded up), over measured LAmax bars."}
+          " Dark-teal line: LAmax −15 dB (nearest whole dB), over measured LAmax bars."}
         {plottedSubtractsDb.includes(LAMAX_LEVEL_SUBTRACT_30_DB) &&
-          " Yellow line: LAmax −30 dB (rounded up), over measured LAmax bars."}
+          " Gold line: LAmax −30 dB (nearest whole dB), over measured LAmax bars."}
         {showGroupedAdjusted &&
           " Matching columns appear in the table below when overlays are enabled."}
         {aligned &&
-          ` Night LAmax omits intervals with wind speed above ${WEATHER_DISCOUNT.windSpeedMs} m/s or rainfall greater than 0 mm (same basis as the night-time LAFmax column in the daily summary).`}
+          ` Charts show all night LAmax samples. Peak rankings and the night-time LAFmax daily-summary column omit intervals with wind speed ${WEATHER_DISCOUNT.windSpeedMs} m/s or greater, or rainfall greater than ${WEATHER_DISCOUNT.rainfallMm} mm in ${WEATHER_DISCOUNT.minConcurrentRainIntervals}+ consecutive intervals.`}
       </Text>
     </>
   );
-}
+});

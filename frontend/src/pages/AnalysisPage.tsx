@@ -3,7 +3,6 @@ import {
   Badge,
   Breadcrumbs,
   Button,
-  Card,
   Group,
   Loader,
   Stack,
@@ -17,16 +16,7 @@ import { IconAlertTriangle, IconArrowLeft } from "@tabler/icons-react";
 import { useMemo } from "react";
 import { Link, useParams } from "react-router-dom";
 
-import AnalysisChartsGrid, {
-  ANALYSIS_CHART_PLOT_HEIGHT,
-} from "../components/AnalysisChartsGrid";
-import DailySummaryTable from "../components/DailySummaryTable";
-import NightLamaxChart from "../components/NightLamaxChart";
-import NoiseChart from "../components/NoiseChart";
-import NoiseWeatherChart from "../components/NoiseWeatherChart";
-import ReadingsTable from "../components/ReadingsTable";
-import StatsPanel from "../components/StatsPanel";
-import WindRainChart from "../components/WindRainChart";
+import LocationAnalysisPanel from "../components/LocationAnalysisPanel";
 import { useAnalysisChartFilters } from "../contexts/AnalysisChartFiltersContext";
 import { api } from "../api/client";
 import type { LocationData, NoiseReadingOut } from "../types/api";
@@ -93,6 +83,31 @@ export default function AnalysisPage() {
     },
   });
 
+  const excludeRange = useMutation({
+    mutationFn: async ({
+      readings,
+    }: {
+      readings: NoiseReadingOut[];
+      locationId: string;
+    }) => {
+      const targets = readings.filter((r) => !r.excluded);
+      // Avoid flooding the API when excluding large windows.
+      const chunkSize = 25;
+      for (let i = 0; i < targets.length; i += chunkSize) {
+        const chunk = targets.slice(i, i + chunkSize);
+        await Promise.all(chunk.map((r) => api.setExcluded(r.id, true)));
+      }
+      return { updatedCount: targets.length };
+    },
+    onError: (err: Error) => {
+      notifications.show({
+        title: "Could not exclude range",
+        message: err.message,
+        color: "red",
+      });
+    },
+  });
+
   const defaultTab = useMemo(
     () => project.data?.locations[0]?.id ?? null,
     [project.data]
@@ -152,82 +167,26 @@ export default function AnalysisPage() {
             const q = locationQueries[i];
             return (
               <Tabs.Panel key={loc.id} value={loc.id} pt="md">
-                {q?.isLoading && <Loader />}
-                {q?.error && (
-                  <Alert color="red" icon={<IconAlertTriangle />}>
-                    {(q.error as Error).message}
-                  </Alert>
-                )}
-                {q?.data && (
-                  <Stack gap="md">
-                    <StatsPanel stats={q.data.stats} />
-
-                    <AnalysisChartsGrid
-                      locationLabel={loc.label}
-                      noiseOnlyPlot={
-                        <NoiseChart
-                          readings={q.data.noise}
-                          weatherAligned={q.data.weather_aligned}
-                          hiddenMetrics={chart1Hidden}
-                          chartHeight={ANALYSIS_CHART_PLOT_HEIGHT}
-                          plotExportBasename={`${loc.label}-graph1-noise`}
-                          onTogglePoint={(reading) =>
-                            toggle.mutate({ reading, locationId: loc.id })
-                          }
-                        />
-                      }
-                      noiseWeatherPlot={
-                        <NoiseWeatherChart
-                          noise={q.data.noise}
-                          weather={q.data.weather_aligned}
-                          hiddenMetrics={chart2Hidden}
-                          chartHeight={ANALYSIS_CHART_PLOT_HEIGHT}
-                          plotExportBasename={`${loc.label}-graph2-noise-weather`}
-                          onTogglePoint={(reading) =>
-                            toggle.mutate({ reading, locationId: loc.id })
-                          }
-                        />
-                      }
-                      windRainPlot={
-                        <WindRainChart
-                          weather={q.data.weather_aligned}
-                          chartHeight={ANALYSIS_CHART_PLOT_HEIGHT}
-                          plotExportBasename={`${loc.label}-graph3-wind-rain`}
-                        />
-                      }
-                      nightLamaxPlot={
-                        <NightLamaxChart
-                          readings={q.data.noise}
-                          weatherAligned={q.data.weather_aligned}
-                          chartHeight={ANALYSIS_CHART_PLOT_HEIGHT}
-                          exportFileBase={loc.label}
-                          onTogglePoint={(reading) =>
-                            toggle.mutate({ reading, locationId: loc.id })
-                          }
-                        />
-                      }
-                    />
-
-                    <DailySummaryTable rows={q.data.daily_summary ?? []} />
-
-                    <Card withBorder radius="md" p="md">
-                      <Stack gap="sm">
-                        <Text fw={600}>Readings</Text>
-                        <Text size="sm" c="dimmed">
-                          Tick a row (or click a noise trace on graphs 1, 2, or 4)
-                          to exclude a reading from the statistics and graphs.
-                        </Text>
-                        <ReadingsTable
-                          readings={q.data.noise}
-                          weatherAligned={q.data.weather_aligned}
-                          onToggle={(reading) =>
-                            toggle.mutate({ reading, locationId: loc.id })
-                          }
-                        />
-                      </Stack>
-                    </Card>
-                  </Stack>
-                )}
+                <LocationAnalysisPanel
+                  locationLabel={loc.label}
+                  projectName={project.data.name}
+                  data={q?.data}
+                  isLoading={!!q?.isLoading}
+                  error={q?.error ? (q.error as Error) : null}
+                  chart1Hidden={chart1Hidden}
+                  chart2Hidden={chart2Hidden}
+                  onToggleReading={(reading) =>
+                    toggle.mutate({ reading, locationId: loc.id })
+                  }
+                  onExcludeRange={async (readings) => {
+                    const res = await excludeRange.mutateAsync({
+                      readings,
+                      locationId: loc.id,
+                    });
+                    await qc.invalidateQueries({ queryKey: locationQueryKey(loc.id) });
+                    return res.updatedCount;
+                  }}
+                />
               </Tabs.Panel>
             );
           })}

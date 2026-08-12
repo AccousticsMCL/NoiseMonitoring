@@ -1,5 +1,5 @@
 import { Text } from "@mantine/core";
-import Plot from "react-plotly.js";
+import { Plot } from "../plotly";
 import type { Data, Layout } from "plotly.js-dist-min";
 import type { NoiseReadingOut, WeatherReadingOut } from "../types/api";
 import { useAnalysisChartFilters } from "../contexts/AnalysisChartFiltersContext";
@@ -9,10 +9,11 @@ import {
   INTERNAL_LAMAX_REFERENCE_DB,
   NOISE_COLORS,
   WEATHER_DISCOUNT,
+  applyMeasuredNoiseYAxisRange,
   baseLayout,
   filterPositiveRainIntervals,
   internalLamaxNightHorizontalShapes,
-  isWeatherDiscountInterval,
+  loggerMsFromTs,
   plotlyConfigForExport,
 } from "./chartTheme";
 import { NOISE_SERIES_SPECS, type NoiseMetricFilterId } from "./noiseSeries";
@@ -46,25 +47,18 @@ export default function NoiseWeatherChart({
   const hiddenSet = new Set(hiddenMetrics);
   const { nightInternalRef } = useAnalysisChartFilters();
 
-  const includedPairs = noise
-    .map((r, i) => ({ r, w: weather[i] }))
-    .filter(({ r }) => !r.excluded);
+  // Plot every noise sample — weather discount applies to stats only, not these lines.
   const excluded = noise.filter((r) => r.excluded);
 
   const traces: Data[] = NOISE_SERIES_SPECS.filter(
     (series) => !hiddenSet.has(series.filterId),
   ).flatMap((series): Data[] => {
-    type Pt = { x: string; y: number; customdata: string; adverse: boolean };
+    type Pt = { x: string; y: number; customdata: string };
     const pts: Pt[] = [];
-    for (const { r, w } of includedPairs) {
+    for (const r of noise) {
       const y = readingValue(r, series.key);
       if (y === null) continue;
-      pts.push({
-        x: r.ts,
-        y,
-        customdata: r.id,
-        adverse: isWeatherDiscountInterval(w),
-      });
+      pts.push({ x: r.ts, y, customdata: r.id });
     }
     if (pts.length === 0) return [];
     return [
@@ -82,11 +76,7 @@ export default function NoiseWeatherChart({
           width: 2.5,
           shape: "linear",
         },
-        hovertemplate: pts.map((p) =>
-          p.adverse
-            ? `<b>${series.plotLabel}</b>: %{y:.1f} dB<br>%{x|%d/%m/%Y %H:%M}<br><i>Wind/rain caveat</i><extra></extra>`
-            : `<b>${series.plotLabel}</b>: %{y:.1f} dB<br>%{x|%d/%m/%Y %H:%M}<extra></extra>`,
-        ),
+        hovertemplate: `<b>${series.plotLabel}</b>: %{y:.1f} dB<br>%{x|%d/%m/%Y %H:%M}<extra></extra>`,
       },
     ];
   });
@@ -101,7 +91,7 @@ export default function NoiseWeatherChart({
       customdata: excluded.map((r) => r.id),
       marker: {
         size: 7,
-        symbol: "x",
+        symbol: "triangle-down",
         color: NOISE_COLORS.excluded,
         line: { width: 1.2, color: NOISE_COLORS.excluded },
       },
@@ -123,7 +113,7 @@ export default function NoiseWeatherChart({
       v != null &&
       !Number.isNaN(v) &&
       v !== 0 &&
-      v > WEATHER_DISCOUNT.windSpeedMs
+      v >= WEATHER_DISCOUNT.windSpeedMs
     );
   });
 
@@ -161,7 +151,7 @@ export default function NoiseWeatherChart({
       y: rainPlotRows.map((w) => w.rainfall),
       marker: {
         size: 8,
-        symbol: "x",
+        symbol: "triangle-down",
         color: rainPlotRows.map(() => NOISE_COLORS.rain),
         line: {
           width: rainPlotRows.map(() => 1.6),
@@ -218,9 +208,11 @@ export default function NoiseWeatherChart({
     l: 74,
   };
 
+  applyMeasuredNoiseYAxisRange(layout, noise);
+
   if (nightInternalRef === "internal45" && noise.length > 0) {
     const times = noise
-      .map((r) => new Date(r.ts).getTime())
+      .map((r) => loggerMsFromTs(r.ts))
       .filter((t) => !Number.isNaN(t));
     if (times.length > 0) {
       const minMs = Math.min(...times);
@@ -262,11 +254,12 @@ export default function NoiseWeatherChart({
         }}
       />
       <Text size="xs" c="dimmed" mt="xs">
-        Wind speed dots omit calm periods (0 m/s). Wind speed is turquoise (lighter turquoise above{" "}
-        {WEATHER_DISCOUNT.windSpeedMs} m/s). Rainfall is shown as blue crosses only when
-        rainfall is greater than zero. Hover noise lines for wind/rain caveats on sound
-        levels.
+        All noise intervals are shown; wind/rain rules omit intervals from statistical analysis
+        only. Wind speed dots omit calm periods (0 m/s); lighter teal marks wind at or above{" "}
+        {WEATHER_DISCOUNT.windSpeedMs} m/s. Rainfall shows as darker-teal downward triangles when
+        greater than zero.
       </Text>
     </>
   );
 }
+

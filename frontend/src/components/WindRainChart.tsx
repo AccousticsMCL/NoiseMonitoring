@@ -1,9 +1,10 @@
 import { Text } from "@mantine/core";
-import Plot from "react-plotly.js";
+import { Plot } from "../plotly";
 import type { Data, Layout } from "plotly.js-dist-min";
 import type { WeatherReadingOut } from "../types/api";
 import {
   CHART_FONT,
+  CHART_SURFACE,
   NOISE_COLORS,
   WEATHER_DISCOUNT,
   baseLayout,
@@ -35,7 +36,9 @@ export default function WindRainChart({
     (w) =>
       w.wind_speed != null &&
       !Number.isNaN(w.wind_speed) &&
-      w.wind_speed > WEATHER_DISCOUNT.windSpeedMs,
+      w.wind_speed != null &&
+      !Number.isNaN(w.wind_speed) &&
+      w.wind_speed >= WEATHER_DISCOUNT.windSpeedMs,
   );
 
   const rainPlotRows = filterPositiveRainIntervals(weather);
@@ -76,7 +79,7 @@ export default function WindRainChart({
       yaxis: "y2",
       marker: {
         size: 8,
-        symbol: "x",
+        symbol: "triangle-down",
         color: rainPlotRows.map(() => NOISE_COLORS.rain),
         line: {
           width: rainPlotRows.map(() => 1.6),
@@ -124,9 +127,9 @@ export default function WindRainChart({
       side: "left",
       anchor: "x",
       showgrid: true,
-      gridcolor: "#e5e7eb",
+      gridcolor: CHART_SURFACE.gridMajor,
       zeroline: false,
-      linecolor: "#475569",
+      linecolor: CHART_SURFACE.axisLine,
       mirror: true,
       ticks: "outside",
       tickfont: { ...CHART_FONT, size: 11 },
@@ -142,7 +145,7 @@ export default function WindRainChart({
       dtick: rainHi <= 5 ? 0.5 : rainHi <= 10 ? 1 : rainHi <= 20 ? 2 : 5,
       showgrid: false,
       zeroline: false,
-      linecolor: "#475569",
+      linecolor: CHART_SURFACE.axisLine,
       ticks: "outside",
       tickfont: { ...CHART_FONT, size: 11 },
     },
@@ -158,10 +161,11 @@ export default function WindRainChart({
         useResizeHandler
       />
       <Text size="xs" c="dimmed" mt="xs">
-        Wind speed is turquoise (lighter turquoise above {WEATHER_DISCOUNT.windSpeedMs} m/s). Rainfall
-        is shown as blue crosses only when rainfall is greater than zero (those intervals
+        Wind speed is shown in MCL teal (lighter teal at {WEATHER_DISCOUNT.windSpeedMs} m/s or above). Rainfall
+        is shown as darker-teal downward triangles only when rainfall is greater than zero (those intervals
         are often discounted when interpreting noise on the charts above).
       </Text>
     </>
   );
 }
+

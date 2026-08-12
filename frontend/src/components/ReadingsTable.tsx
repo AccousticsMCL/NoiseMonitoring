@@ -1,6 +1,12 @@
 import { Badge, Checkbox, ScrollArea, Table, Text } from "@mantine/core";
 import type { NoiseReadingOut, WeatherReadingOut } from "../types/api";
-import { WEATHER_DISCOUNT, isWeatherDiscountInterval } from "./chartTheme";
+import { formatLoggerTimestamp } from "./chartTheme";
+import {
+  WEATHER_DISCOUNT,
+  rainRunDiscountFlags,
+  isWeatherDiscountInterval,
+  readingAnalysisStatusLabel,
+} from "./chartTheme";
 
 interface Props {
   readings: NoiseReadingOut[];
@@ -14,6 +20,12 @@ export default function ReadingsTable({
   weatherAligned,
   onToggle,
 }: Props) {
+  const aligned =
+    weatherAligned &&
+    weatherAligned.length === readings.length &&
+    readings.length > 0;
+  const rainFlags = aligned ? rainRunDiscountFlags(weatherAligned) : [];
+
   return (
     <ScrollArea.Autosize mah={420} offsetScrollbars>
       <Table stickyHeader withTableBorder withColumnBorders striped highlightOnHover>
@@ -27,16 +39,17 @@ export default function ReadingsTable({
         </Table.Thead>
         <Table.Tbody>
           {readings.map((r, i) => {
-            const w = weatherAligned?.[i];
-            const windRainHighlight =
-              !r.excluded &&
-              weatherAligned &&
-              weatherAligned.length === readings.length &&
-              isWeatherDiscountInterval(w);
+            const w = aligned ? weatherAligned[i] : undefined;
+            const rainRun = Boolean(rainFlags[i]);
+            const weatherExcluded =
+              !r.excluded && isWeatherDiscountInterval(w, rainRun);
+            const windRainHighlight = weatherExcluded;
             return (
               <Table.Tr
                 key={r.id}
-                opacity={r.excluded ? 0.55 : 1}
+                opacity={
+                  readingAnalysisStatusLabel(r, w, rainRun) === "Excluded" ? 0.55 : 1
+                }
                 style={{
                   backgroundColor: windRainHighlight
                     ? WEATHER_DISCOUNT.rowHighlight
@@ -44,12 +57,12 @@ export default function ReadingsTable({
                 }}
               >
                 <Table.Td>
-                  <Text size="sm">{new Date(r.ts).toLocaleString()}</Text>
+                  <Text size="sm">{formatLoggerTimestamp(r.ts)}</Text>
                 </Table.Td>
                 <Table.Td>{r.db_level.toFixed(1)}</Table.Td>
                 <Table.Td>
-                  {r.excluded ? (
-                    <Badge color="gray" variant="light">
+                  {readingAnalysisStatusLabel(r, w, rainRun) === "Excluded" ? (
+                    <Badge color={r.excluded ? "gray" : "cyan"} variant="light">
                       Excluded
                     </Badge>
                   ) : (

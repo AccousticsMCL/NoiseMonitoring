@@ -1,8 +1,11 @@
 import { Badge, Group, Paper, Stack, Table, Text, Title } from "@mantine/core";
 import type { PeriodStatsOut } from "../types/api";
+import { MCL_BRAND } from "./chartTheme";
 
 interface Props {
   rows: PeriodStatsOut[];
+  /** When true, omit outer Paper wrapper (parent supplies layout). */
+  embedded?: boolean;
 }
 
 function fmt(v: number | null | undefined): string {
@@ -17,7 +20,7 @@ function formatDate(iso: string): string {
   return iso;
 }
 
-export default function DailySummaryTable({ rows }: Props) {
+export default function DailySummaryTable({ rows, embedded = false }: Props) {
   const day = rows.filter((r) => r.period === "day");
   const night = rows.filter((r) => r.period === "night");
 
@@ -63,14 +66,16 @@ export default function DailySummaryTable({ rows }: Props) {
     if (items.length === 0) return null;
     return (
       <>
-        <Table.Tr style={{ background: "#f8fafc" }}>
+        <Table.Tr style={{ background: MCL_BRAND.surfaceTint }}>
           <Table.Th colSpan={headerCells.length}>
             <Group gap="xs">
               <Badge color={color} variant="light" size="sm">
                 {label}
               </Badge>
               <Text size="xs" c="dimmed">
-                {label === "Daytime" ? "07:00 \u2013 23:00" : "23:00 \u2013 07:00"}
+                {label === "Daytime"
+                  ? "07:00 \u2013 23:00"
+                  : "23:00 \u2013 07:00"}
               </Text>
             </Group>
           </Table.Th>
@@ -80,20 +85,32 @@ export default function DailySummaryTable({ rows }: Props) {
     );
   };
 
-  return (
-    <Paper withBorder radius="md" p="md">
-      <Stack gap="sm">
+  const content = (
+    <Stack gap="sm">
+      {!embedded ? (
         <Group justify="space-between" align="flex-end">
           <div>
             <Title order={5}>Daily summary</Title>
             <Text size="xs" c="dimmed">
-              Sound pressure level (dB re 20\u00B5Pa). Values exclude readings
-              you've toggled off.
+              Sound pressure level (dB re 20\u00B5Pa). Values exclude manual
+              exclusions and weather-discounted intervals. Daytime is 07:00–23:00
+              local; night-time is 23:00–07:00 (morning segment ends before
+              07:00:00; 07:00:00 is daytime).
             </Text>
           </div>
         </Group>
+      ) : (
+        <div>
+          <Text fw={600} size="sm">
+            Daily summary
+          </Text>
+          <Text size="xs" c="dimmed">
+            Per-day daytime (07:00–23:00) and night-time (23:00–07:00) levels.
+          </Text>
+        </div>
+      )}
 
-        <Table
+      <Table
           striped
           highlightOnHover
           withTableBorder
@@ -113,17 +130,24 @@ export default function DailySummaryTable({ rows }: Props) {
             </Table.Tr>
           </Table.Thead>
           <Table.Tbody>
-            <Section label="Daytime" color="blue" items={day} />
-            <Section label="Night-time" color="grape" items={night} />
+            <Section label="Daytime" color="cyan" items={day} />
+            <Section label="Night-time" color="teal" items={night} />
           </Table.Tbody>
         </Table>
 
-        {rows.length === 0 && (
-          <Text size="sm" c="dimmed">
-            No daytime or night-time periods within the data range yet.
-          </Text>
-        )}
-      </Stack>
+      {rows.length === 0 && (
+        <Text size="sm" c="dimmed">
+          No daytime or night-time periods within the data range yet.
+        </Text>
+      )}
+    </Stack>
+  );
+
+  if (embedded) return content;
+
+  return (
+    <Paper withBorder radius="md" p="md">
+      {content}
     </Paper>
   );
 }

@@ -10,6 +10,8 @@ import {
 } from "docx";
 import * as XLSX from "xlsx";
 
+import { triggerDownload } from "./exportDownload";
+
 export type NightLamaxDualAdjustDb = 15 | 30;
 
 export interface NightLamaxTableExportInput {
@@ -27,6 +29,7 @@ export interface NightLamaxTableExportInput {
       rank: number;
       timestampDisplay: string;
       lamaxDb: string;
+      occurrenceNote: string;
       lamaxAdjustedDb: string[];
     }[];
   }[];
@@ -36,18 +39,6 @@ export interface NightLamaxTableExportInput {
 export function slugifyFileBase(name: string): string {
   const s = name.trim().replace(/[/\\?%*:|"<>]/g, "-").replace(/\s+/g, "_");
   return s.slice(0, 80) || "night-lamax";
-}
-
-function triggerDownload(blob: Blob, filename: string): void {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  a.rel = "noopener";
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  URL.revokeObjectURL(url);
 }
 
 function dualAdjustColumnHeader(subtractDb: NightLamaxDualAdjustDb): string {
@@ -67,6 +58,7 @@ function buildAoA(input: NightLamaxTableExportInput): string[][] {
     "#",
     "Timestamp (local)",
     lamaxCol,
+    "Occurrence note",
     ...subs.map(dualAdjustColumnHeader),
   ];
   const padLen = header.length - 1;
@@ -75,7 +67,7 @@ function buildAoA(input: NightLamaxTableExportInput): string[][] {
 
   const rows: string[][] = [];
   rows.push([
-    "Night LAmax — overall peak and top 5 per statutory night",
+    "Night LAmax — overall peak and top 15 per statutory night",
     ...titlePad,
   ]);
   rows.push([...header]);
@@ -98,12 +90,20 @@ function buildAoA(input: NightLamaxTableExportInput): string[][] {
         String(row.rank),
         row.timestampDisplay,
         row.lamaxDb,
+        row.occurrenceNote,
         ...row.lamaxAdjustedDb,
       ]);
     }
   }
 
   return rows;
+}
+
+/** Row data for Excel / combined workbook export. */
+export function nightLamaxTableRowsAoa(
+  input: NightLamaxTableExportInput,
+): string[][] {
+  return buildAoA(input);
 }
 
 export function downloadNightLamaxExcel(
@@ -145,6 +145,7 @@ export async function downloadNightLamaxWord(
     docCell("#"),
     docCell("Timestamp (local)"),
     docCell(lamaxCol),
+    docCell("Occurrence note"),
     ...subs.map((s) => docCell(dualAdjustColumnHeader(s))),
   ];
 
@@ -162,6 +163,7 @@ export async function downloadNightLamaxWord(
           docCell(String(i + 1)),
           docCell(r.timestampDisplay),
           docCell(r.lamaxDb),
+          docCell(""),
           ...r.lamaxAdjustedDb.map((c) => docCell(c)),
         ],
       }),
@@ -189,6 +191,7 @@ export async function downloadNightLamaxWord(
             docCell(String(row.rank)),
             docCell(row.timestampDisplay),
             docCell(row.lamaxDb),
+            docCell(row.occurrenceNote),
             ...row.lamaxAdjustedDb.map((c) => docCell(c)),
           ],
         }),
@@ -218,7 +221,7 @@ export async function downloadNightLamaxWord(
           new Paragraph({
             children: [
               new TextRun(
-                `Overall peak (night) and top five LAmax levels per statutory night (23:00–07:00 local).${dualNote}`,
+                `Overall peak (night) and top fifteen LAmax levels per statutory night (23:00–07:00 local; 07:00:00 is daytime). Duplicate levels are noted when the same LAmax appears multiple times in one night.${dualNote}`,
               ),
             ],
           }),
